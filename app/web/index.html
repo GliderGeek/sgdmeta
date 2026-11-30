@@ -70,7 +70,9 @@
                 font: inherit; white-space: normal; text-align: left; }
   button.link:hover:not(:disabled) { background: none; color: var(--accent-dark); }
   /* input with a fixed suffix, e.g. the .xlsx of the file name */
-  input[type=date] { font: inherit; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: #fff; }
+  select.year { min-width: 130px; }
+  #typeFilters h3 { margin-top: 22px; }
+  input[type=date], input[type=number] { font: inherit; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: #fff; }
   .radios { display: flex; gap: 22px; font-size: 14px; }
   .radios label { display: flex; align-items: center; gap: 7px; cursor: pointer; }
   .radios input { accent-color: var(--accent); width: 16px; height: 16px; margin: 0; }
@@ -156,7 +158,7 @@
       <h2>Selectie</h2>
       <p class="hint">Kies welke documenten in de export komen.</p>
       <div class="row">
-        <span class="lbl">Documenttype</span>
+        <span class="lbl">Documentsoort</span>
         <select id="fDoctype"></select>
       </div>
       <div class="row">
@@ -164,15 +166,14 @@
         <div class="radios" id="fKamers"></div>
       </div>
       <div class="row">
-        <span class="lbl">Periode</span>
-        <input type="date" id="fFrom"> <span class="status">t/m</span> <input type="date" id="fTo">
+        <span class="lbl">Vergaderjaar</span>
+        <select id="fYearFrom" class="year"></select> <span class="status">t/m</span>
+        <select id="fYearTo" class="year"></select>
       </div>
-      <div class="row">
-        <span class="lbl">Ondertekenaar</span>
-        <input type="text" id="fSigner" placeholder="bijv. de koning" spellcheck="false" style="max-width:320px">
-      </div>
-      <p class="hint hidden" id="signerHint" style="margin:6px 0 0 118px"></p>
-      <div class="row" style="margin-top:14px">
+
+      <div id="typeFilters"></div>
+
+      <div class="row" id="rijRow" style="margin-top:14px">
         <span class="lbl">Eén rij per</span>
         <div class="radios">
           <label><input type="radio" name="rij" value="document"> document</label>
@@ -392,17 +393,47 @@ async function dbChanged() {
 }
 
 // ============================================================ 2 selectie
+// The filters of each document type, as on zoek.officielebekendmakingen.nl
+// (as far as the metadata has them). Other types have only the common ones.
+const TYPE_FILTERS = {
+  "Handelingen": [
+    { field: "dossier", label: "Dossiernummer", kind: "text", ph: "bijv. 23400 of 23400 XV" },
+    { field: "spreker", label: "Spreker", kind: "name", ph: "bijv. wallage" },
+    { field: "datum", label: "Vergaderdatum", kind: "dates" },
+    { field: "pagina", label: "Pagina's", kind: "numbers" },
+  ],
+  "Kamerstuk": [
+    { field: "dossier", label: "Dossiernummer", kind: "text", ph: "bijv. 23400 of 23400 XV" },
+    { field: "ondernummer", label: "Ondernummer", kind: "text", ph: "bijv. 2" },
+    { field: "ondertekenaar", label: "Ondertekenaar", kind: "name", ph: "bijv. de koning" },
+    { field: "datum", label: "Datum indiening", kind: "dates" },
+  ],
+  "Kamervragen (Aanhangsel)": [
+    { field: "aanhangsel", label: "Aanhangselnummer", kind: "text", ph: "bijv. 74" },
+    { field: "datum", label: "Datum vraag", kind: "dates" },
+  ],
+};
+const PER_DOSSIER = ["Kamerstuk", "Handelingen"];
+const OPS = { text: ["eq"], name: ["woorden"], dates: ["gte", "lte"], numbers: ["gte", "lte"] };
+
+// Values of the type filters, per type, so switching back and forth keeps them.
+const typeValues = {};
+
+function currentType() { return $("fDoctype").value; }
+
 function currentView() {
   const filters = [];
-  const add = (field, op, value) => { if (value.trim()) filters.push({ field, op, value: value.trim() }); };
-  add("doctype", "eq", $("fDoctype").value);
+  const add = (field, op, value) => { if (value && value.trim()) filters.push({ field, op, value: value.trim() }); };
+  const type = currentType();
+  add("doctype", "eq", type);
   // Nothing ticked means all Kamers.
   add("kamer", "in", [...document.querySelectorAll('#fKamers input:checked')].map((c) => c.value).join(", "));
-  add("datum", "gte", $("fFrom").value);
-  add("datum", "lte", $("fTo").value);
-  add("ondertekenaar", "woorden", $("fSigner").value);
+  add("vergaderjaar", "gte", $("fYearFrom").value);
+  add("vergaderjaar", "lte", $("fYearTo").value);
+  for (const f of TYPE_FILTERS[type] || [])
+    for (const op of OPS[f.kind]) add(f.field, op, (typeValues[type] || {})[f.field + ":" + op]);
   const rij = document.querySelector('input[name="rij"]:checked');
-  return { rij: rij ? rij.value : "document", filters };
+  return { rij: PER_DOSSIER.includes(type) && rij ? rij.value : "document", filters };
 }
 
 function filterValue(view, field, op) {
@@ -418,6 +449,56 @@ function fillSelect(sel, options, allLabel, want) {
   sel.value = options.some((o) => o.value === want) ? want : "";
 }
 
+// renderTypeFilters shows the filters of the chosen document type.
+function renderTypeFilters() {
+  const type = currentType();
+  const box = $("typeFilters");
+  box.textContent = "";
+  $("rijRow").classList.toggle("hidden", !PER_DOSSIER.includes(type));
+  const fields = TYPE_FILTERS[type];
+  if (!fields) return;
+  const vals = typeValues[type] = typeValues[type] || {};
+  const h = document.createElement("h3");
+  h.textContent = $("fDoctype").selectedOptions[0].textContent.replace(/\s*\(.*$/, "");
+  box.append(h);
+
+  for (const f of fields) {
+    const row = document.createElement("div");
+    row.className = "row";
+    const lbl = document.createElement("span");
+    lbl.className = "lbl"; lbl.textContent = f.label;
+    row.append(lbl);
+    const input = (op, type, ph) => {
+      const el = document.createElement("input");
+      el.type = type; el.spellcheck = false;
+      if (ph) el.placeholder = ph;
+      el.value = vals[f.field + ":" + op] || "";
+      const changed = () => { vals[f.field + ":" + op] = el.value; viewChanged(); };
+      el.addEventListener(type === "text" ? "input" : "change", type === "text" ? debounce(changed, 400) : changed);
+      return el;
+    };
+    if (f.kind === "dates" || f.kind === "numbers") {
+      const t = f.kind === "dates" ? "date" : "number";
+      const sep = document.createElement("span");
+      sep.className = "status"; sep.textContent = "t/m";
+      const from = input("gte", t), to = input("lte", t);
+      if (t === "number") { from.min = to.min = 1; from.style.width = to.style.width = "120px"; }
+      row.append(from, sep, to);
+    } else {
+      const el = input(OPS[f.kind][0], "text", f.ph);
+      el.style.maxWidth = "320px";
+      row.append(el);
+    }
+    box.append(row);
+    if (f.kind === "name") {
+      const hint = document.createElement("p");
+      hint.className = "hint hidden"; hint.id = "nameHint"; hint.dataset.field = f.field;
+      hint.style.margin = "6px 0 0 118px";
+      box.append(hint);
+    }
+  }
+}
+
 const saveSettings = debounce(() => api("/api/settings", settings).catch(() => {}), 400);
 
 function collect() {
@@ -431,7 +512,8 @@ function collect() {
 async function loadMeta() {
   const meta = await api("/api/meta");
   const v = settings.view || {};
-  fillSelect($("fDoctype"), meta.doctypes, "Alle documenttypen", filterValue(v, "doctype"));
+  const types = [...meta.doctypes].sort((a, b) => a.value.localeCompare(b.value));
+  fillSelect($("fDoctype"), types, "Alle documentsoorten", filterValue(v, "doctype"));
   const ticked = filterValue(v, "kamer").split(",").map((x) => x.trim());
   $("fKamers").textContent = "";
   for (const k of meta.kamers) {
@@ -442,27 +524,42 @@ async function loadMeta() {
     label.append(box, ` ${k.value} (${nf.format(k.count)})`);
     $("fKamers").append(label);
   }
-  $("fFrom").value = filterValue(v, "datum", "gte");
-  $("fTo").value = filterValue(v, "datum", "lte");
-  $("fSigner").value = filterValue(v, "ondertekenaar");
+  for (const [id, op, all] of [["fYearFrom", "gte", "vanaf het begin"], ["fYearTo", "lte", "tot het eind"]]) {
+    const sel = $(id);
+    sel.textContent = "";
+    sel.append(new Option(all, ""));
+    for (const y of meta.vergaderjaren) sel.append(new Option(y, y));
+    sel.value = filterValue(v, "vergaderjaar", op);
+  }
+  // The saved type filters go back into their fields.
+  const type = currentType();
+  if (TYPE_FILTERS[type]) {
+    typeValues[type] = {};
+    for (const f of TYPE_FILTERS[type])
+      for (const op of OPS[f.kind]) typeValues[type][f.field + ":" + op] = filterValue(v, f.field, op);
+  }
   for (const r of document.querySelectorAll('input[name="rij"]')) r.checked = r.value === (v.rij || "document");
+  renderTypeFilters();
   refreshPreview();
   refreshNames();
 }
 
-// Which signatory names the typed words match, so the user sees what the
-// filter finds (and does not find).
+// Which names the typed words match, so the user sees what the filter finds
+// (and does not find).
 let namesSeq = 0;
 async function refreshNames() {
   const seq = ++namesSeq;
-  const value = $("fSigner").value.trim();
-  if (!value) { show($("signerHint"), ""); return; }
+  const hint = $("nameHint");
+  if (!hint) return;
+  const field = hint.dataset.field;
+  const value = ((typeValues[currentType()] || {})[field + ":woorden"] || "").trim();
+  if (!value) { show(hint, ""); return; }
   let r;
-  try { r = await api("/api/names", { view: currentView(), value }); } catch (e) { return; }
+  try { r = await api("/api/names", { view: currentView(), field, value }); } catch (e) { return; }
   if (seq !== namesSeq) return;
-  show($("signerHint"), r.names.length
+  show(hint, r.names.length
     ? "Komt overeen met: " + r.names.map((n) => `${n.value} (${nf.format(n.count)})`).join(", ")
-    : "Geen ondertekenaars gevonden met deze woorden.");
+    : "Geen namen gevonden met deze woorden.");
 }
 
 let previewSeq = 0;
@@ -509,9 +606,9 @@ async function refreshPreview() {
 }
 
 function viewChanged() { collect(); refreshPreview(); refreshNames(); }
-for (const id of ["fDoctype", "fFrom", "fTo"]) $(id).addEventListener("change", viewChanged);
+$("fDoctype").addEventListener("change", () => { renderTypeFilters(); viewChanged(); });
+for (const id of ["fYearFrom", "fYearTo"]) $(id).addEventListener("change", viewChanged);
 for (const r of document.querySelectorAll('input[name="rij"]')) r.addEventListener("change", viewChanged);
-$("fSigner").addEventListener("input", debounce(viewChanged, 400));
 
 // ============================================================ 3 export
 function renderExportSummary() {

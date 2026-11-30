@@ -180,9 +180,18 @@ func dossierDB(t *testing.T) *sql.DB {
 	}
 	stmts := []string{
 		`CREATE TABLE document (identifier TEXT PRIMARY KEY, doctype TEXT, title TEXT, creator TEXT,
-			vergaderjaar TEXT, datum TEXT, dossiernummer TEXT, preferred_url TEXT)`,
+			vergaderjaar TEXT, datum TEXT, dossiernummer TEXT, ondernummer TEXT, preferred_url TEXT,
+			startpagina INTEGER, aantalpaginas INTEGER)`,
 		`CREATE TABLE spreker (identifier TEXT, naam TEXT)`,
 		`CREATE TABLE ondertekening (identifier TEXT, naam TEXT)`,
+		`CREATE TABLE behandeld_dossier (identifier TEXT, nummer TEXT)`,
+		`INSERT INTO document (identifier, doctype, title, creator, vergaderjaar, datum, startpagina, aantalpaginas) VALUES
+			('h1', 'Handelingen', 'Handelingen 1 oktober 1993', 'Tweede Kamer der Staten-Generaal', '1993-1994', '1993-10-01', 100, 20),
+			('h2', 'Handelingen', 'Handelingen 1 november 1993', 'Tweede Kamer der Staten-Generaal', '1993-1994', '1993-11-01', 300, 10),
+			('q1', 'Kamervragen (Aanhangsel)', 'Aanhangsel Tweede Kamer 1993-1994 nummer 74', 'Tweede Kamer der Staten-Generaal', '1993-1994', '1993-10-05', 1, 1),
+			('q2', 'Kamervragen (Aanhangsel)', 'Aanhangsel Tweede Kamer 1993-1994 nummer 174', 'Tweede Kamer der Staten-Generaal', '1993-1994', '1993-10-06', 2, 1)`,
+		`INSERT INTO spreker VALUES ('h1', 'Wallage'), ('h1', 'De Vries'), ('h2', 'Ter Veld')`,
+		`INSERT INTO behandeld_dossier VALUES ('h1', '23400 XV'), ('h1', '23141'), ('h2', '23400 XVI')`,
 		`CREATE TABLE sprekers_dekking (doctype TEXT, vergaderjaar TEXT, documenten INT, met_sprekers INT)`,
 		`INSERT INTO document (identifier, doctype, title, creator, datum, dossiernummer) VALUES
 			('a1', 'Kamerstuk', 'Begroting XV 1994; Memorie van toelichting', 'Tweede Kamer der Staten-Generaal', '1993-09-21', '23400 XV'),
@@ -280,16 +289,16 @@ func TestDossierScenario(t *testing.T) {
 
 func TestDossierGroupsChaptersAndPicksTitle(t *testing.T) {
 	db := dossierDB(t)
-	v := View{Rij: "dossier", Filters: []Filter{{"ondertekenaar", "woorden", "DE VRIES"}}}
+	v := View{Rij: "dossier", Filters: []Filter{{"doctype", "eq", "Kamerstuk"}, {"ondertekenaar", "woorden", "DE VRIES"}}}
 	rows := collect(t, db, v)
 	if len(rows) != 1 {
 		t.Fatalf("rows = %v", rows)
 	}
 	// One row for 23400 XV and XVI; the title most documents carry, up to ";".
-	if r := rows[0]; r[1] != "23400" || r[2] != "Begroting XV 1994" {
+	if r := rows[0]; r[2] != "23400" || r[3] != "Begroting XV 1994" {
 		t.Errorf("row = %v", r)
 	}
-	if cols := v.columns(); len(cols) != 5 || cols[0].Label != "Ondertekenaar" {
+	if cols := v.columns(); len(cols) != 6 || cols[0].Label != "Ondertekenaar" || cols[1].Label != "Documenttype" {
 		t.Errorf("only filled-in filters become columns: %v", cols)
 	}
 }
@@ -313,8 +322,8 @@ func TestDateFilter(t *testing.T) {
 func TestKamerMultiSelect(t *testing.T) {
 	db := dossierDB(t)
 	both := View{Filters: []Filter{{"kamer", "in", "Tweede Kamer, Eerste Kamer"}}}
-	if rows := collect(t, db, both); len(rows) != 9 {
-		t.Errorf("both Kamers: %d rows", len(rows))
+	if rows := collect(t, db, both); len(rows) != 13 {
+		t.Errorf("both Kamers: %d rows", len(rows)) // 9 kamerstukken, 2 handelingen, 2 kamervragen
 	}
 	ek := View{Filters: []Filter{{"kamer", "in", "Eerste Kamer"}}}
 	if rows := collect(t, db, ek); len(rows) != 1 {
@@ -326,10 +335,78 @@ func TestKamerMultiSelect(t *testing.T) {
 	}
 }
 
+func ids(rows [][]string, col int) string {
+	var out []string
+	for _, r := range rows {
+		out = append(out, r[col])
+	}
+	return fmt.Sprint(out)
+}
+
+// Filters belong to a document type: those of another type are ignored.
+func TestTypeSpecificFilters(t *testing.T) {
+	db := dossierDB(t)
+	view := func(doctype string, fs ...Filter) View {
+		return View{Filters: append([]Filter{{"doctype", "eq", doctype}}, fs...)}
+	}
+	cases := []struct {
+		name string
+		v    View
+		want string // identifiers (column 1, after Documenttype)
+	}{
+		{"spreker", view("Handelingen", Filter{"spreker", "woorden", "ter veld"}), "[h2]"},
+		{"dossier basis", view("Handelingen", Filter{"dossier", "eq", "23400"}), "[h1 h2]"},
+		{"dossier hoofdstuk", view("Handelingen", Filter{"dossier", "eq", "23400 XVI"}), "[h2]"},
+		{"pagina overlap", view("Handelingen", Filter{"pagina", "gte", "115"}, Filter{"pagina", "lte", "120"}), "[h1]"},
+		{"kamerstuk dossier", view("Kamerstuk", Filter{"dossier", "eq", "23400"}), "[a1 a2 a3]"},
+		{"aanhangsel exact", view("Kamervragen (Aanhangsel)", Filter{"aanhangsel", "eq", "74"}), "[q1]"},
+		{"ondertekenaar genegeerd bij Handelingen",
+			view("Handelingen", Filter{"ondertekenaar", "woorden", "de graaf"}), "[h1 h2]"},
+	}
+	for _, c := range cases {
+		var col int
+		for i, cc := range c.v.columns() {
+			if cc.Key == "identifier" {
+				col = i
+			}
+		}
+		if got := ids(collect(t, db, c.v), col); got != c.want {
+			t.Errorf("%s: %s, want %s", c.name, got, c.want)
+		}
+	}
+	if _, _, err := view("Handelingen", Filter{"pagina", "gte", "tien"}).where(); err == nil {
+		t.Error("invalid page accepted")
+	}
+}
+
+// Handelingen per dossier: through the dossiers they discussed, with the
+// title of the kamerstukken of that dossier.
+func TestHandelingenPerDossier(t *testing.T) {
+	db := dossierDB(t)
+	v := View{Rij: "dossier", Filters: []Filter{{"doctype", "eq", "Handelingen"}}}
+	rows := collect(t, db, v)
+	if got := ids(rows, 1); got != "[23141 23400]" {
+		t.Fatalf("dossiers = %s", got)
+	}
+	if rows[1][2] != "Begroting XV 1994" || rows[0][2] != "" {
+		t.Errorf("titles = %q, %q", rows[0][2], rows[1][2])
+	}
+	// A dossier filter limits the rows to that dossier, not to the
+	// handelingen that (also) discussed it.
+	v.Filters = append(v.Filters, Filter{"dossier", "eq", "23400"})
+	if got := ids(collect(t, db, v), 2); got != "[23400]" {
+		t.Errorf("filtered dossiers = %s", got)
+	}
+	// Per dossier needs Kamerstukken or Handelingen.
+	if (View{Rij: "dossier", Filters: []Filter{{"doctype", "eq", "Naamlijst"}}}).perDossier() {
+		t.Error("Naamlijst per dossier")
+	}
+}
+
 func TestMatchingNames(t *testing.T) {
 	db := dossierDB(t)
 	v := View{Filters: []Filter{{"kamer", "in", "Tweede Kamer"}}}
-	names, err := v.matchingNames(db, "de graaf", 10)
+	names, err := v.matchingNames(db, "ondertekenaar", "de graaf", 10)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -354,7 +431,7 @@ func TestLinksAsScript(t *testing.T) {
 
 func TestExportDossierHasHyperlinks(t *testing.T) {
 	db := dossierDB(t)
-	v := View{Rij: "dossier", Filters: []Filter{{"ondertekenaar", "woorden", "de vries"}}}
+	v := View{Rij: "dossier", Filters: []Filter{{"doctype", "eq", "Kamerstuk"}, {"ondertekenaar", "woorden", "de vries"}}}
 	out := filepath.Join(t.TempDir(), "x.xlsx")
 	if err := writeExport(db, v, out, 1, nil); err != nil {
 		t.Fatal(err)
@@ -364,8 +441,8 @@ func TestExportDossierHasHyperlinks(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer f.Close()
-	// Columns: Ondertekenaar, Dossiernummer, Titel dossier, kamerstukken (D), handelingen (E).
-	for _, cell := range []string{"D2", "E2"} {
+	// Columns: Ondertekenaar, Documenttype, Dossiernummer, Titel dossier, kamerstukken (E), handelingen (F).
+	for _, cell := range []string{"E2", "F2"} {
 		ok, link, err := f.GetCellHyperLink(sheetName, cell)
 		if err != nil || !ok || !strings.HasPrefix(link, "https://zoek.officielebekendmakingen.nl/") {
 			t.Errorf("%s: ok=%v link=%q err=%v", cell, ok, link, err)

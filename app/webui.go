@@ -613,6 +613,10 @@ func (s *server) handleMeta(*http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	years, err := vergaderjaren(db)
+	if err != nil {
+		return nil, err
+	}
 	byCreator := map[string]int64{}
 	for _, c := range creators {
 		byCreator[c.Value] = c.Count
@@ -625,7 +629,7 @@ func (s *server) handleMeta(*http.Request) (any, error) {
 		}
 		kamerOpts = append(kamerOpts, o)
 	}
-	return map[string]any{"doctypes": types, "kamers": kamerOpts}, nil
+	return map[string]any{"doctypes": types, "kamers": kamerOpts, "vergaderjaren": years}, nil
 }
 
 // handleNames tells which signatory names match what the user typed, so the
@@ -633,6 +637,7 @@ func (s *server) handleMeta(*http.Request) (any, error) {
 func (s *server) handleNames(r *http.Request) (any, error) {
 	var in struct {
 		View  View   `json:"view"`
+		Field string `json:"field"` // ondertekenaar or spreker
 		Value string `json:"value"`
 	}
 	if err := decode(r, &in); err != nil {
@@ -642,7 +647,7 @@ func (s *server) handleNames(r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	names, err := in.View.matchingNames(db, in.Value, 12)
+	names, err := in.View.matchingNames(db, in.Field, in.Value, 12)
 	if err != nil {
 		return nil, err
 	}

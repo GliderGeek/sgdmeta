@@ -122,6 +122,25 @@ type option struct {
 	Count int64  `json:"count"`
 }
 
+// vergaderjaren lists the parliamentary years, oldest first.
+func vergaderjaren(db *sql.DB) ([]string, error) {
+	rows, err := db.Query(`SELECT DISTINCT vergaderjaar FROM document
+		WHERE vergaderjaar IS NOT NULL AND vergaderjaar != '' ORDER BY 1`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []string{}
+	for rows.Next() {
+		var y string
+		if err := rows.Scan(&y); err != nil {
+			return nil, err
+		}
+		out = append(out, y)
+	}
+	return out, rows.Err()
+}
+
 // distinctCounts lists the values of a document column (doctype or
 // creator) with how many documents have each.
 func distinctCounts(db *sql.DB, col string) ([]option, error) {
