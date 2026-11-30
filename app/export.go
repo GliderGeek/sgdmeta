@@ -76,46 +76,14 @@ func writeXLSX(db *sql.DB, v View, path string, progress func(int64)) error {
 	if err := f.SetSheetName("Sheet1", sheetName); err != nil {
 		return err
 	}
-	sw, err := f.NewStreamWriter(sheetName)
+	cols := v.columns()
+	var err error
+	if v.perDossier() {
+		err = writeLinked(f, db, v, cols, progress)
+	} else {
+		err = writeStreamed(f, db, v, cols, progress)
+	}
 	if err != nil {
-		return err
-	}
-	bold, err := f.NewStyle(&excelize.Style{Font: &excelize.Font{Bold: true}})
-	if err != nil {
-		return err
-	}
-	for i, c := range columns {
-		if err := sw.SetColWidth(i+1, i+1, c.width); err != nil {
-			return err
-		}
-	}
-	if err := sw.SetPanes(&excelize.Panes{Freeze: true, YSplit: 1, TopLeftCell: "A2", ActivePane: "bottomLeft"}); err != nil {
-		return err
-	}
-	header := make([]any, len(columns))
-	for i, c := range columns {
-		header[i] = excelize.Cell{StyleID: bold, Value: c.Label}
-	}
-	if err := sw.SetRow("A1", header); err != nil {
-		return err
-	}
-
-	row := 1
-	tick := reportEvery(progress)
-	cells := make([]any, len(columns))
-	err = v.eachRow(db, 0, func(rec []string) error {
-		row++
-		for i, s := range rec {
-			cells[i] = s
-		}
-		cell, _ := excelize.CoordinatesToCellName(1, row)
-		tick()
-		return sw.SetRow(cell, cells)
-	})
-	if err != nil {
-		return err
-	}
-	if err := sw.Flush(); err != nil {
 		return err
 	}
 	// Not SaveAs: that picks the format from the extension, and the
@@ -129,4 +97,117 @@ func writeXLSX(db *sql.DB, v View, path string, progress func(int64)) error {
 		return err
 	}
 	return out.Close()
+}
+
+func headerRow(f *excelize.File, cols []column) ([]any, error) {
+	bold, err := f.NewStyle(&excelize.Style{Font: &excelize.Font{Bold: true}})
+	if err != nil {
+		return nil, err
+	}
+	header := make([]any, len(cols))
+	for i, c := range cols {
+		header[i] = excelize.Cell{StyleID: bold, Value: c.Label}
+	}
+	return header, nil
+}
+
+var freezeHeader = &excelize.Panes{Freeze: true, YSplit: 1, TopLeftCell: "A2", ActivePane: "bottomLeft"}
+
+// writeStreamed writes row by row, for any number of rows (a row per
+// document can be hundreds of thousands). The stream writer cannot make
+// hyperlinks, so links stay plain text here.
+func writeStreamed(f *excelize.File, db *sql.DB, v View, cols []column, progress func(int64)) error {
+	sw, err := f.NewStreamWriter(sheetName)
+	if err != nil {
+		return err
+	}
+	for i, c := range cols {
+		if err := sw.SetColWidth(i+1, i+1, c.width); err != nil {
+			return err
+		}
+	}
+	if err := sw.SetPanes(freezeHeader); err != nil {
+		return err
+	}
+	header, err := headerRow(f, cols)
+	if err != nil {
+		return err
+	}
+	if err := sw.SetRow("A1", header); err != nil {
+		return err
+	}
+	row := 1
+	tick := reportEvery(progress)
+	cells := make([]any, len(cols))
+	err = v.eachRow(db, 0, func(rec []string) error {
+		row++
+		for i, s := range rec {
+			cells[i] = s
+		}
+		cell, _ := excelize.CoordinatesToCellName(1, row)
+		tick()
+		return sw.SetRow(cell, cells)
+	})
+	if err != nil {
+		return err
+	}
+	return sw.Flush()
+}
+
+// excelMaxLinks is how many hyperlinks Excel accepts on one worksheet.
+const excelMaxLinks = 65_530
+
+// writeLinked writes through the regular API, which can make hyperlinks.
+// Used for a row per dossier: at most some tens of thousands of rows.
+func writeLinked(f *excelize.File, db *sql.DB, v View, cols []column, progress func(int64)) error {
+	for i, c := range cols {
+		name, _ := excelize.ColumnNumberToName(i + 1)
+		if err := f.SetColWidth(sheetName, name, name, c.width); err != nil {
+			return err
+		}
+	}
+	if err := f.SetPanes(sheetName, freezeHeader); err != nil {
+		return err
+	}
+	header, err := headerRow(f, cols)
+	if err != nil {
+		return err
+	}
+	if err := f.SetSheetRow(sheetName, "A1", &header); err != nil {
+		return err
+	}
+	linkStyle, err := f.NewStyle(&excelize.Style{Font: &excelize.Font{Color: "0563C1", Underline: "single"}})
+	if err != nil {
+		return err
+	}
+
+	row, links := 1, 0
+	tick := reportEvery(progress)
+	err = v.eachRow(db, 0, func(rec []string) error {
+		row++
+		vals := make([]any, len(rec))
+		for i, s := range rec {
+			vals[i] = s
+		}
+		cell, _ := excelize.CoordinatesToCellName(1, row)
+		if err := f.SetSheetRow(sheetName, cell, &vals); err != nil {
+			return err
+		}
+		for i, c := range cols {
+			if !c.Link || rec[i] == "" || links >= excelMaxLinks {
+				continue
+			}
+			cell, _ := excelize.CoordinatesToCellName(i+1, row)
+			if err := f.SetCellHyperLink(sheetName, cell, rec[i], "External"); err != nil {
+				return err
+			}
+			if err := f.SetCellStyle(sheetName, cell, cell, linkStyle); err != nil {
+				return err
+			}
+			links++
+		}
+		tick()
+		return nil
+	})
+	return err
 }

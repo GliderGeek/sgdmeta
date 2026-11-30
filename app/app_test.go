@@ -94,11 +94,11 @@ func TestReadOnlyDSNKeepsFileUntouched(t *testing.T) {
 }
 
 func TestDoctypes(t *testing.T) {
-	got, err := doctypes(mustOpen(t, fixtureDB(t, 1)))
+	got, err := distinctCounts(mustOpen(t, fixtureDB(t, 1)), "doctype")
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []option{{"Handelingen", 1}, {"Kamerstuk", 2}}
+	want := []option{{"Kamerstuk", 2}, {"Handelingen", 1}}
 	if fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Errorf("got %v, want %v", got, want)
 	}
@@ -156,9 +156,220 @@ func TestViewRows(t *testing.T) {
 		t.Fatalf("count = %d, %v", n, err)
 	}
 	var ids []string
-	err = v.eachRow(db, 0, func(rec []string) error { ids = append(ids, rec[0]); return nil })
+	// The filled-in filter comes first as a column, then the document.
+	err = v.eachRow(db, 0, func(rec []string) error {
+		if rec[0] != "Kamerstuk" {
+			t.Errorf("search column = %q", rec[0])
+		}
+		ids = append(ids, rec[1])
+		return nil
+	})
 	if err != nil || fmt.Sprint(ids) != "[k-1 k-2]" { // ordered by vergaderjaar
 		t.Errorf("rows = %v, %v", ids, err)
+	}
+}
+
+// dossierDB has kamerstukken of two ministers with similar names, in
+// dossiers with and without chapters.
+func dossierDB(t *testing.T) *sql.DB {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), dbFileName)
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stmts := []string{
+		`CREATE TABLE document (identifier TEXT PRIMARY KEY, doctype TEXT, title TEXT, creator TEXT,
+			vergaderjaar TEXT, datum TEXT, dossiernummer TEXT, preferred_url TEXT)`,
+		`CREATE TABLE spreker (identifier TEXT, naam TEXT)`,
+		`CREATE TABLE ondertekening (identifier TEXT, naam TEXT)`,
+		`CREATE TABLE sprekers_dekking (doctype TEXT, vergaderjaar TEXT, documenten INT, met_sprekers INT)`,
+		`INSERT INTO document (identifier, doctype, title, creator, datum, dossiernummer) VALUES
+			('a1', 'Kamerstuk', 'Begroting XV 1994; Memorie van toelichting', 'Tweede Kamer der Staten-Generaal', '1993-09-21', '23400 XV'),
+			('a2', 'Kamerstuk', 'Begroting XVI 1994; Nota', 'Tweede Kamer der Staten-Generaal', '1993-09-22', '23400 XVI'),
+			('a3', 'Kamerstuk', 'Begroting XV 1994; Brief', 'Tweede Kamer der Staten-Generaal', '1993-12-01', '23400 XV'),
+			('b1', 'Kamerstuk', 'Wet op iets', 'Tweede Kamer der Staten-Generaal', '1983-01-01', '17900'),
+			('b2', 'Kamerstuk', 'Wet op iets anders', 'Tweede Kamer der Staten-Generaal', '1989-11-11', '9952'),
+			('b3', 'Kamerstuk', 'Te laat', 'Tweede Kamer der Staten-Generaal', '1989-11-12', '9953'),
+			('b4', 'Kamerstuk', 'Zonder dossier', 'Tweede Kamer der Staten-Generaal', '1984-01-01', NULL),
+			('b5', 'Kamerstuk', 'Eerste Kamer', 'Eerste Kamer der Staten-Generaal', '1984-01-01', '17901'),
+			('c1', 'Kamerstuk', 'Andere minister', 'Tweede Kamer der Staten-Generaal', '1984-01-01', '17902')`,
+		`INSERT INTO ondertekening VALUES
+			('a1', 'B. de Vries'), ('a2', 'B. de Vries'), ('a3', 'DE VRIES'),
+			('b1', 'L. de Graaf'), ('b2', 'mede namens de Minister, L. de Graaf'),
+			('b3', 'L. de Graaf'), ('b4', 'L. de Graaf'), ('b5', 'L. de Graaf'),
+			('c1', 'D.Y.W. de Graaff-Nauta')`,
+		"PRAGMA user_version = 1",
+	}
+	for _, s := range stmts {
+		if _, err := db.Exec(s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	db.Close()
+	ro, _, err := openDB(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ro.Close() })
+	return ro
+}
+
+func collect(t *testing.T, db *sql.DB, v View) [][]string {
+	t.Helper()
+	var out [][]string
+	if err := v.eachRow(db, 0, func(rec []string) error { out = append(out, rec); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	n, err := v.count(db)
+	if err != nil || n != int64(len(out)) {
+		t.Errorf("count = %d (%v), rows = %d", n, err, len(out))
+	}
+	return out
+}
+
+func TestWords(t *testing.T) {
+	for in, want := range map[string]string{
+		"L. de Graaf":            " l de graaf ",
+		"D.Y.W. de Graaff-Nauta": " d y w de graaff nauta ",
+		"  DE  Koning (B.P.)":    " de koning b p ",
+		"Ter Veld":               " ter veld ",
+		"...":                    "",
+	} {
+		if got := words(in); got != want {
+			t.Errorf("words(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// The scenario of kamerstukken.py: dossiers of kamerstukken of the Tweede
+// Kamer that a minister signed in a period.
+func TestDossierScenario(t *testing.T) {
+	db := dossierDB(t)
+	v := View{Rij: "dossier", Filters: []Filter{
+		{"doctype", "eq", "Kamerstuk"},
+		{"kamer", "in", "Tweede Kamer"},
+		{"datum", "gte", "1982-11-01"},
+		{"datum", "lte", "1989-11-11"},
+		{"ondertekenaar", "woorden", "de graaf"},
+	}}
+	rows := collect(t, db, v)
+	// Not 9953 (after the period), not the document without dossier, not
+	// the Eerste Kamer, not de Graaff-Nauta; 9952 before 17900 (numeric).
+	var got []string
+	for _, r := range rows {
+		got = append(got, r[5])
+	}
+	if fmt.Sprint(got) != "[9952 17900]" {
+		t.Errorf("dossiers = %v", got)
+	}
+	cols := v.columns()
+	var labels []string
+	for _, c := range cols {
+		labels = append(labels, c.Label)
+	}
+	want := "[Ondertekenaar Startdatum Einddatum Documenttype Kamer Dossiernummer Titel dossier " +
+		"Link naar kamerstukken Link naar handelingen]"
+	if fmt.Sprint(labels) != want {
+		t.Errorf("columns = %v", labels)
+	}
+	if r := rows[0]; r[0] != "de graaf" || r[1] != "1982-11-01" || r[2] != "1989-11-11" || r[6] != "Wet op iets anders" {
+		t.Errorf("row = %v", r)
+	}
+}
+
+func TestDossierGroupsChaptersAndPicksTitle(t *testing.T) {
+	db := dossierDB(t)
+	v := View{Rij: "dossier", Filters: []Filter{{"ondertekenaar", "woorden", "DE VRIES"}}}
+	rows := collect(t, db, v)
+	if len(rows) != 1 {
+		t.Fatalf("rows = %v", rows)
+	}
+	// One row for 23400 XV and XVI; the title most documents carry, up to ";".
+	if r := rows[0]; r[1] != "23400" || r[2] != "Begroting XV 1994" {
+		t.Errorf("row = %v", r)
+	}
+	if cols := v.columns(); len(cols) != 5 || cols[0].Label != "Ondertekenaar" {
+		t.Errorf("only filled-in filters become columns: %v", cols)
+	}
+}
+
+func TestDateFilter(t *testing.T) {
+	db := dossierDB(t)
+	v := View{Filters: []Filter{{"datum", "gte", "1989-11-11"}, {"datum", "lte", "1989-11-12"}}}
+	if rows := collect(t, db, v); len(rows) != 2 { // both bounds inclusive
+		t.Errorf("rows = %v", rows)
+	}
+	bad := View{Filters: []Filter{{"datum", "gte", "11-11-1989"}}}
+	if _, _, err := bad.where(); err == nil {
+		t.Error("invalid date accepted")
+	}
+	empty := View{Filters: []Filter{{"datum", "gte", ""}, {"ondertekenaar", "woorden", " . "}}}
+	if where, _, err := empty.where(); err != nil || where != "" {
+		t.Errorf("empty filters: %q %v", where, err)
+	}
+}
+
+func TestKamerMultiSelect(t *testing.T) {
+	db := dossierDB(t)
+	both := View{Filters: []Filter{{"kamer", "in", "Tweede Kamer, Eerste Kamer"}}}
+	if rows := collect(t, db, both); len(rows) != 9 {
+		t.Errorf("both Kamers: %d rows", len(rows))
+	}
+	ek := View{Filters: []Filter{{"kamer", "in", "Eerste Kamer"}}}
+	if rows := collect(t, db, ek); len(rows) != 1 {
+		t.Errorf("Eerste Kamer: %d rows", len(rows))
+	}
+	bad := View{Filters: []Filter{{"kamer", "in", "Tweede Kamer, Senaat"}}}
+	if _, _, err := bad.where(); err == nil {
+		t.Error("unknown Kamer accepted")
+	}
+}
+
+func TestMatchingNames(t *testing.T) {
+	db := dossierDB(t)
+	v := View{Filters: []Filter{{"kamer", "in", "Tweede Kamer"}}}
+	names, err := v.matchingNames(db, "de graaf", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Within the Kamer filter: b5 (Eerste Kamer) does not count.
+	want := "[{L. de Graaf 3} {mede namens de Minister, L. de Graaf 1}]"
+	if fmt.Sprint(names) != want {
+		t.Errorf("names = %v", names)
+	}
+}
+
+// The links must be exactly those of kamerstukken.py (copied from its output).
+func TestLinksAsScript(t *testing.T) {
+	ks := "https://zoek.officielebekendmakingen.nl/resultaten?q=%28c.product-area%3D%3D%22sgd%22%29and%28%28dt.creator%3D%3D%22Tweede%20Kamer%20der%20Staten-Generaal%22%29or%28dt.creator%3D%3D%22Tweede%20Kamer%20OCV%20%252f%20UCV%22%29%29and%28%28dt.type%3D%3D%22Kamerstuk%22%29and%28w.dossiernummer%3D%3D%2223400%22%29%29&zv=&pg=10&col=Kamerstuk&svel=Datumdocument&svol=Oplopend&hist=1"
+	hd := "https://zoek.officielebekendmakingen.nl/resultaten?q=%28c.product-area%3D%3D%22sgd%22%29and%28%28dt.creator%3D%3D%22Tweede%20Kamer%20der%20Staten-Generaal%22%29or%28dt.creator%3D%3D%22Tweede%20Kamer%20OCV%20%252f%20UCV%22%29%29and%28%28dt.type%3D%3D%22Handelingen%22%29and%28w.behandeldDossier%3D%3D%2223400%22%29%29&zv=&col=Handelingen&hist=1"
+	if got := kamerstukkenURL("23400"); got != ks {
+		t.Errorf("kamerstukkenURL =\n%s", got)
+	}
+	if got := handelingenURL("23400"); got != hd {
+		t.Errorf("handelingenURL =\n%s", got)
+	}
+}
+
+func TestExportDossierHasHyperlinks(t *testing.T) {
+	db := dossierDB(t)
+	v := View{Rij: "dossier", Filters: []Filter{{"ondertekenaar", "woorden", "de vries"}}}
+	out := filepath.Join(t.TempDir(), "x.xlsx")
+	if err := writeExport(db, v, out, 1, nil); err != nil {
+		t.Fatal(err)
+	}
+	f, err := excelize.OpenFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	// Columns: Ondertekenaar, Dossiernummer, Titel dossier, kamerstukken (D), handelingen (E).
+	for _, cell := range []string{"D2", "E2"} {
+		ok, link, err := f.GetCellHyperLink(sheetName, cell)
+		if err != nil || !ok || !strings.HasPrefix(link, "https://zoek.officielebekendmakingen.nl/") {
+			t.Errorf("%s: ok=%v link=%q err=%v", cell, ok, link, err)
+		}
 	}
 }
 

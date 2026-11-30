@@ -194,6 +194,7 @@ func (s *server) routes() *http.ServeMux {
 	s.api(mux, "/api/download/cancel", s.handleDownloadCancel)
 	s.api(mux, "/api/meta", s.handleMeta)
 	s.api(mux, "/api/preview", s.handlePreview)
+	s.api(mux, "/api/names", s.handleNames)
 	s.api(mux, "/api/export/start", s.handleExportStart)
 	s.api(mux, "/api/export/status", s.status(&s.export))
 	s.api(mux, "/api/open", func(*http.Request) (any, error) { return nil, openFile(s.exportPath()) })
@@ -604,11 +605,48 @@ func (s *server) handleMeta(*http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	types, err := doctypes(db)
+	types, err := distinctCounts(db, "doctype")
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"doctypes": types, "columns": columns}, nil
+	creators, err := distinctCounts(db, "creator")
+	if err != nil {
+		return nil, err
+	}
+	byCreator := map[string]int64{}
+	for _, c := range creators {
+		byCreator[c.Value] = c.Count
+	}
+	kamerOpts := []option{}
+	for _, k := range kamers {
+		o := option{Value: k.name}
+		for _, c := range k.creators {
+			o.Count += byCreator[c]
+		}
+		kamerOpts = append(kamerOpts, o)
+	}
+	return map[string]any{"doctypes": types, "kamers": kamerOpts}, nil
+}
+
+// handleNames tells which signatory names match what the user typed, so the
+// page can show what the filter will find.
+func (s *server) handleNames(r *http.Request) (any, error) {
+	var in struct {
+		View  View   `json:"view"`
+		Value string `json:"value"`
+	}
+	if err := decode(r, &in); err != nil {
+		return nil, err
+	}
+	db, err := s.currentDB()
+	if err != nil {
+		return nil, err
+	}
+	names, err := in.View.matchingNames(db, in.Value, 12)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"names": names}, nil
 }
 
 func (s *server) handlePreview(r *http.Request) (any, error) {
@@ -634,7 +672,7 @@ func (s *server) handlePreview(r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"count": n, "rows": rows, "excelMax": excelMaxRows - 1}, nil
+	return map[string]any{"count": n, "columns": in.View.columns(), "rows": rows, "excelMax": excelMaxRows - 1}, nil
 }
 
 func (s *server) exportPath() string {

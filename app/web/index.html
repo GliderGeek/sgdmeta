@@ -70,6 +70,10 @@
                 font: inherit; white-space: normal; text-align: left; }
   button.link:hover:not(:disabled) { background: none; color: var(--accent-dark); }
   /* input with a fixed suffix, e.g. the .xlsx of the file name */
+  input[type=date] { font: inherit; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: #fff; }
+  .radios { display: flex; gap: 22px; font-size: 14px; }
+  .radios label { display: flex; align-items: center; gap: 7px; cursor: pointer; }
+  .radios input { accent-color: var(--accent); width: 16px; height: 16px; margin: 0; }
   .suffixed { flex: 1; display: flex; min-width: 0; }
   .suffixed input { flex: 1; min-width: 0; border-top-right-radius: 0; border-bottom-right-radius: 0; }
   .suffixed span { padding: 9px 11px; border: 1px solid var(--line); border-left: none; background: #f7f9fa;
@@ -155,6 +159,26 @@
         <span class="lbl">Documenttype</span>
         <select id="fDoctype"></select>
       </div>
+      <div class="row">
+        <span class="lbl">Kamer</span>
+        <div class="radios" id="fKamers"></div>
+      </div>
+      <div class="row">
+        <span class="lbl">Periode</span>
+        <input type="date" id="fFrom"> <span class="status">t/m</span> <input type="date" id="fTo">
+      </div>
+      <div class="row">
+        <span class="lbl">Ondertekenaar</span>
+        <input type="text" id="fSigner" placeholder="bijv. de koning" spellcheck="false" style="max-width:320px">
+      </div>
+      <p class="hint hidden" id="signerHint" style="margin:6px 0 0 118px"></p>
+      <div class="row" style="margin-top:14px">
+        <span class="lbl">Eén rij per</span>
+        <div class="radios">
+          <label><input type="radio" name="rij" value="document"> document</label>
+          <label><input type="radio" name="rij" value="dossier"> dossier</label>
+        </div>
+      </div>
 
       <div class="count" id="count"></div>
       <div class="tablewrap"><table id="preview"><thead></thead><tbody></tbody></table></div>
@@ -203,7 +227,6 @@ const T = new URLSearchParams(location.search).get("t");
 const $ = (id) => document.getElementById(id);
 const nf = new Intl.NumberFormat("nl-NL");
 let settings = {};
-let columns = [];
 let db = { ok: false };
 let step = 1;
 let busy = false;      // download or export running: no navigating away
@@ -371,14 +394,28 @@ async function dbChanged() {
 // ============================================================ 2 selectie
 function currentView() {
   const filters = [];
-  const dt = $("fDoctype").value;
-  if (dt) filters.push({ field: "doctype", op: "eq", value: dt });
-  return { filters };
+  const add = (field, op, value) => { if (value.trim()) filters.push({ field, op, value: value.trim() }); };
+  add("doctype", "eq", $("fDoctype").value);
+  // Nothing ticked means all Kamers.
+  add("kamer", "in", [...document.querySelectorAll('#fKamers input:checked')].map((c) => c.value).join(", "));
+  add("datum", "gte", $("fFrom").value);
+  add("datum", "lte", $("fTo").value);
+  add("ondertekenaar", "woorden", $("fSigner").value);
+  const rij = document.querySelector('input[name="rij"]:checked');
+  return { rij: rij ? rij.value : "document", filters };
 }
 
-function filterValue(view, field) {
-  const f = (view && view.filters || []).find((f) => f.field === field);
+function filterValue(view, field, op) {
+  const f = (view && view.filters || []).find((f) => f.field === field && (!op || f.op === op));
   return f ? f.value : "";
+}
+
+function fillSelect(sel, options, allLabel, want) {
+  sel.textContent = "";
+  const total = options.reduce((a, o) => a + o.count, 0);
+  sel.append(new Option(`${allLabel} (${nf.format(total)})`, ""));
+  for (const o of options) sel.append(new Option(`${o.value} (${nf.format(o.count)})`, o.value));
+  sel.value = options.some((o) => o.value === want) ? want : "";
 }
 
 const saveSettings = debounce(() => api("/api/settings", settings).catch(() => {}), 400);
@@ -393,20 +430,39 @@ function collect() {
 
 async function loadMeta() {
   const meta = await api("/api/meta");
-  columns = meta.columns;
-  const sel = $("fDoctype");
-  sel.textContent = "";
-  const total = meta.doctypes.reduce((a, o) => a + o.count, 0);
-  sel.append(new Option(`Alle documenttypen (${nf.format(total)})`, ""));
-  for (const o of meta.doctypes) sel.append(new Option(`${o.value} (${nf.format(o.count)})`, o.value));
-  const want = filterValue(settings.view, "doctype");
-  sel.value = [...sel.options].some((o) => o.value === want) ? want : "";
-
-  const head = $("preview").tHead;
-  head.textContent = "";
-  const tr = head.insertRow();
-  for (const c of columns) { const th = document.createElement("th"); th.textContent = c.label; tr.append(th); }
+  const v = settings.view || {};
+  fillSelect($("fDoctype"), meta.doctypes, "Alle documenttypen", filterValue(v, "doctype"));
+  const ticked = filterValue(v, "kamer").split(",").map((x) => x.trim());
+  $("fKamers").textContent = "";
+  for (const k of meta.kamers) {
+    const label = document.createElement("label");
+    const box = document.createElement("input");
+    box.type = "checkbox"; box.value = k.value; box.checked = ticked.includes(k.value);
+    box.addEventListener("change", viewChanged);
+    label.append(box, ` ${k.value} (${nf.format(k.count)})`);
+    $("fKamers").append(label);
+  }
+  $("fFrom").value = filterValue(v, "datum", "gte");
+  $("fTo").value = filterValue(v, "datum", "lte");
+  $("fSigner").value = filterValue(v, "ondertekenaar");
+  for (const r of document.querySelectorAll('input[name="rij"]')) r.checked = r.value === (v.rij || "document");
   refreshPreview();
+  refreshNames();
+}
+
+// Which signatory names the typed words match, so the user sees what the
+// filter finds (and does not find).
+let namesSeq = 0;
+async function refreshNames() {
+  const seq = ++namesSeq;
+  const value = $("fSigner").value.trim();
+  if (!value) { show($("signerHint"), ""); return; }
+  let r;
+  try { r = await api("/api/names", { view: currentView(), value }); } catch (e) { return; }
+  if (seq !== namesSeq) return;
+  show($("signerHint"), r.names.length
+    ? "Komt overeen met: " + r.names.map((n) => `${n.value} (${nf.format(n.count)})`).join(", ")
+    : "Geen ondertekenaars gevonden met deze woorden.");
 }
 
 let previewSeq = 0;
@@ -423,8 +479,15 @@ async function refreshPreview() {
   $("count").innerHTML = "";
   const b = document.createElement("b");
   b.textContent = nf.format(r.count);
-  $("count").append(b, ` ${r.count === 1 ? "document" : "documenten"}` +
+  const unit = currentView().rij === "dossier" ? ["dossier", "dossiers"] : ["document", "documenten"];
+  $("count").append(b, ` ${r.count === 1 ? unit[0] : unit[1]}` +
     (r.count > r.rows.length ? ` — hieronder de eerste ${r.rows.length}` : ""));
+
+  const columns = r.columns;
+  const head = $("preview").tHead;
+  head.textContent = "";
+  const htr = head.insertRow();
+  for (const c of columns) { const th = document.createElement("th"); th.textContent = c.label; htr.append(th); }
 
   const body = $("preview").tBodies[0];
   body.textContent = "";
@@ -432,9 +495,9 @@ async function refreshPreview() {
     const tr = body.insertRow();
     row.forEach((v, i) => {
       const td = tr.insertCell();
-      const key = columns[i].key;
-      td.className = key === "title" ? "title" : "nowrap";
-      if (key === "preferred_url" && /^https?:\/\//.test(v)) {
+      const c = columns[i];
+      td.className = c.key === "title" ? "title" : "nowrap";
+      if (c.link && /^https?:\/\//.test(v)) {
         const a = document.createElement("a");
         a.href = v; a.target = "_blank"; a.rel = "noopener"; a.textContent = "openen";
         td.append(a);
@@ -445,7 +508,10 @@ async function refreshPreview() {
   if (step === 3) renderExportSummary();
 }
 
-$("fDoctype").addEventListener("change", () => { collect(); refreshPreview(); });
+function viewChanged() { collect(); refreshPreview(); refreshNames(); }
+for (const id of ["fDoctype", "fFrom", "fTo"]) $(id).addEventListener("change", viewChanged);
+for (const r of document.querySelectorAll('input[name="rij"]')) r.addEventListener("change", viewChanged);
+$("fSigner").addEventListener("input", debounce(viewChanged, 400));
 
 // ============================================================ 3 export
 function renderExportSummary() {

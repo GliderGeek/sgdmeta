@@ -122,10 +122,14 @@ type option struct {
 	Count int64  `json:"count"`
 }
 
-// doctypes lists the document types with how many documents each has.
-func doctypes(db *sql.DB) ([]option, error) {
-	rows, err := db.Query(`SELECT doctype, COUNT(*) FROM document
-		WHERE doctype IS NOT NULL GROUP BY doctype ORDER BY doctype`)
+// distinctCounts lists the values of a document column (doctype or
+// creator) with how many documents have each.
+func distinctCounts(db *sql.DB, col string) ([]option, error) {
+	if col != "doctype" && col != "creator" { // never user input, but be sure
+		return nil, fmt.Errorf("onbekende kolom %q", col)
+	}
+	rows, err := db.Query(`SELECT ` + col + `, COUNT(*) FROM document
+		WHERE ` + col + ` IS NOT NULL AND ` + col + ` != '' GROUP BY 1 ORDER BY 2 DESC`)
 	if err != nil {
 		return nil, err
 	}
